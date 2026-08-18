@@ -1,0 +1,486 @@
+# ============================================================================
+# MODE D'EMPLOI
+# 1. Flasher ce fichier avec le mode capture RF active.
+# 2. Appuyer sur chaque bouton de la telecommande et relever dans les logs les
+#    lignes PREFIX, BITS et RAW.
+# 3. Reporter les prefixes releves dans les substitutions ci-dessous.
+# 4. Reporter les tableaux RAW releves dans les scripts d'emission correspondants.
+# 5. Desactiver le mode capture RF, puis flasher a nouveau.
+# ============================================================================
+
+# ============================================================================
+# ZONE A PERSONNALISER — noms, prefixes de decodage et trames RAW
+# ============================================================================
+substitutions:
+  device_name: autoday-ha
+  device_friendly: Autoday Fan HA
+  fan_name: "Ventilateur"
+  light_name: "Plafonnier Ventilateur"
+  pfx_speed1: "11111000101101010000111001000"
+  pfx_speed2: "11111000101101010000111010101"
+  pfx_speed3: "11111000101101010000111010011"
+  pfx_speed4: "11111000101101010000111000100"
+  pfx_speed5: "11111000101101010000111010000"
+  pfx_speed6: "11111000101101010000111010001"
+  pfx_light_on: "11111000101101010000111001111"
+  pfx_light_off: "11111000101101010000111010111"
+  pfx_off: "11111000101101010000111000010"
+  pfx_reverse: "11111000101101010000111001010"
+  TX_GUARD_MS: "1500"
+  DEBOUNCE_MS: "1500"
+  PREFIX_LEN: "29"
+  MARK_THRESH: "535"
+
+# Board: ESP32 DevKit V1 (Espressif)
+# Definition: definitions/boards/esp32-devkit-v1/manifest.yaml
+
+globals:
+  - id: booting
+    type: bool
+    restore_value: no
+    initial_value: 'true'
+
+  # Instant de la dernière émission RF (verrou anti-boucle)
+  - id: g_last_tx_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+
+  # Anti-rebond réception
+  - id: g_last_rx_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+
+  - id: g_last_btn
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+
+  # Vrai pendant une mise à jour d'état venant de la télécommande
+  - id: g_from_remote
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+  # Sens de rotation supposé : false = normal, true = inversé
+  - id: g_fan_direction
+    type: bool
+    restore_value: yes
+    initial_value: 'false'
+
+  - id: g_raw_frame
+    type: std::vector<int32_t>
+    
+
+  # Mode capture : journalisation detaillee des trames RF recues
+  - id: g_capture_mode
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${device_friendly}
+  on_boot:
+    priority: -100
+    then:
+      - delay: 5s
+      - lambda: |-
+          id(ventilateur_fan).direction = id(g_fan_direction) ? fan::FanDirection::REVERSE : fan::FanDirection::FORWARD;
+          id(ventilateur_fan).publish_state();
+      - globals.set:
+          id: booting
+          value: 'false'
+
+esp32:
+  variant: esp32
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: "vHaJ4bcS3amDM7yzr5hE62cqhUxujFmMuP50CyFsxW8="
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: ${device_friendly} Fallback Hotspot
+    password: "M9ErR3zfl3AB"
+
+captive_portal:
+
+spi:
+  clk_pin: 18
+  miso_pin: 19
+  mosi_pin: 23
+
+cc1101:
+  - cs_pin: GPIO5
+    id: cc1101_1
+    frequency: 433.92MHz
+    modulation_type: ASK/OOK
+
+# Capture RF : active uniquement pendant la phase d'apprentissage
+switch:
+  - platform: template
+    name: "Mode capture RF"
+    id: capture_rf
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    turn_on_action:
+      - lambda: 'id(g_capture_mode) = true;'
+    turn_off_action:
+      - lambda: 'id(g_capture_mode) = false;'
+
+text_sensor:
+  - platform: template
+    name: "Dernier bouton télécommande"
+    id: last_button
+    update_interval: never
+
+remote_transmitter:
+  id: tx_rf
+  pin:
+    number: GPIO4
+  carrier_duty_percent: 100%
+  on_transmit:
+    then:
+      - cc1101.begin_tx
+      - globals.set:
+          id: g_last_tx_ms
+          value: !lambda 'return millis();'
+  on_complete:
+    then:
+      - cc1101.begin_rx
+      - globals.set:
+          id: g_last_tx_ms
+          value: !lambda 'return millis();'
+
+remote_receiver:
+  pin:
+    number: GPIO17
+  dump: []
+  tolerance: 50%
+  filter: 50us
+  idle: 4ms
+  on_raw:
+    then:
+      - lambda: |-
+          const uint32_t TX_GUARD_MS  = ${TX_GUARD_MS};
+          const uint32_t DEBOUNCE_MS  = ${DEBOUNCE_MS};
+          const int      PREFIX_LEN   = ${PREFIX_LEN};
+          const uint32_t MARK_THRESH  = ${MARK_THRESH};
+
+          uint32_t now = millis();
+
+          // --- Verrou anti-boucle : on vient d'émettre, on ignore ---
+          if (now - id(g_last_tx_ms) < TX_GUARD_MS) return;
+
+          // --- Décodage mark court/long ---
+          std::string bits;
+          bits.reserve(48);
+          for (auto v : x) {
+            if (v > 0) bits += (((uint32_t) v) > MARK_THRESH) ? '1' : '0';
+          }
+          if ((int) bits.size() < PREFIX_LEN) return;
+
+          std::string pfx = bits.substr(0, PREFIX_LEN);
+
+          if (id(g_capture_mode)) {
+            std::string raw_code = "[";
+            for (size_t i = 0; i < x.size(); i++) {
+              if (i > 0) raw_code += ", ";
+              raw_code += std::to_string(x[i]);
+            }
+            raw_code += "]";
+            ESP_LOGI("capture", "BITS: %s", bits.c_str());
+            ESP_LOGI("capture", "PREFIX: %s", pfx.c_str());
+            ESP_LOGI("capture", "RAW: %s", raw_code.c_str());
+          }
+
+          struct RfSig { const char *name; const char *pfx; int action; };
+          // action : 1..6 = vitesse, 7 = lumiere ON, 8 = lumiere OFF,
+          //          9 = ventilo OFF, 10 = reverse
+          static const RfSig RF_TABLE[] = {
+            {"Vitesse 1",   "${pfx_speed1}",  1},
+            {"Vitesse 2",   "${pfx_speed2}",  2},
+            {"Vitesse 3",   "${pfx_speed3}",  3},
+            {"Vitesse 4",   "${pfx_speed4}",  4},
+            {"Vitesse 5",   "${pfx_speed5}",  5},
+            {"Vitesse 6",   "${pfx_speed6}",  6},
+            {"Lumiere ON",  "${pfx_light_on}",  7},
+            {"Lumiere OFF", "${pfx_light_off}",  8},
+            {"Ventilo OFF", "${pfx_off}",  9},
+            {"Reverse",     "${pfx_reverse}", 10},
+          };
+          const int RF_COUNT = sizeof(RF_TABLE) / sizeof(RF_TABLE[0]);
+
+          const RfSig *hit = nullptr;
+          for (int s = 0; s < RF_COUNT; s++) {
+            if (pfx == RF_TABLE[s].pfx) { hit = &RF_TABLE[s]; break; }
+          }
+          if (hit == nullptr) return;
+
+          // --- Anti-rebond sur les répétitions d'un même appui ---
+          if (id(g_last_btn) == hit->name && (now - id(g_last_rx_ms)) < DEBOUNCE_MS) return;
+          id(g_last_btn)   = hit->name;
+          id(g_last_rx_ms) = now;
+
+          id(last_button).publish_state(hit->name);
+          ESP_LOGI("rfrx", "Telecommande: %s", hit->name);
+
+          // --- Mise à jour des entités SANS réémettre ---
+          id(g_from_remote) = true;
+
+          if (hit->action >= 1 && hit->action <= 6) {
+            auto call = id(ventilateur_fan).make_call();
+            call.set_state(true);
+            call.set_speed(hit->action);
+            call.perform();
+          } else if (hit->action == 9) {
+            auto call = id(ventilateur_fan).make_call();
+            call.set_state(false);
+            call.perform();
+          } else if (hit->action == 7) {
+            auto call = id(ventilateur_light).make_call();
+            call.set_state(true);
+            call.perform();
+          } else if (hit->action == 8) {
+            auto call = id(ventilateur_light).make_call();
+            call.set_state(false);
+            call.perform();
+            } else if (hit->action == 10) {
+              id(g_fan_direction) = !id(g_fan_direction);
+              id(ventilateur_fan).direction = id(g_fan_direction) ? fan::FanDirection::REVERSE
+                                                                  : fan::FanDirection::FORWARD;
+              id(ventilateur_fan).publish_state();
+              ESP_LOGI("rfrx", "${fan_name} sens -> %s", id(g_fan_direction) ? "inverse" : "normal");
+            }
+
+          id(g_from_remote) = false;
+
+# ZONE A PERSONNALISER — scripts d'emission RAW (valeurs a relever/coller)
+# ============================================================================
+script:
+  - id: fan_off_rf
+    then:
+      - repeat:
+          count: 6
+          then:
+            # Trames RAW de la commande d'arret du ventilateur
+            - remote_transmitter.transmit_raw:
+                code: [
+                  -1094, 745, -343, 723, -346, 739, -346, 736, -335, 731, -338, 334, -761, 314, -760, 341, -742, 736, -344, 332, -742, 734, -330, 740, -335, 339, -746, 748, -342, 317, -736, 738, -349, 336, -747, 357, -716, 332, -761, 314, -753, 740, -341,
+                  728, -341, 744, -326, 362, -745, 318, -746, 348, -717, 339, -752, 744, -344, 329, -743, 337, -727, 336, -735, 340, -768, 319, -738, 747, -337, 337, -730, 737, -343, 337, -738, 333, -758, 740, -342, 715, -364, 335, -689
+                ]
+            - delay: 40ms
+
+  - id: fan_speed1_rf
+    then:
+      - repeat:
+          count: 6
+          then:
+            # Trames RAW de la commande Vitesse 1 du ventilateur
+            - remote_transmitter.transmit_raw:
+                code: [
+                  -1115, 736, -336, 727, -339, 732, -360, 739, -328, 736, -341, 349, -718, 342, -746, 343, -750, 717, -343, 353, -742, 723, -349, 742, -319, 353, -743, 737, -328, 340, -747, 728, -340, 360, -718, 341, -735, 340, -750, 318, -745, 748, -337,
+                  736, -332, 740, -343, 336, -741, 355, -737, 743, -328, 336, -743, 325, -742, 342, -745, 341, -720, 745, -340, 346, -741, 335, -741, 340, -736, 343, -726, 346, -744, 346, -718, 340, -747, 337, -734, 732, -365, 328, -691
+                ]
+            - delay: 40ms
+
+  - id: fan_speed2_rf
+    then:
+      - repeat:
+          count: 6
+          then:
+            # Trames RAW de la commande Vitesse 2 du ventilateur
+            - remote_transmitter.transmit_raw:
+                code: [
+                  -1093, 747, -320, 745, -340, 748, -317, 763, -327, 741, -336, 353, -715, 357, -737, 340, -727, 741, -342, 348, -719, 743, -346, 739, -344, 336, -734, 740, -341, 343, -720, 741, -369, 340, -715, 358, -712, 339, -747, 358, -715, 731, -363,
+                  740, -341, 715, -339, 343, -740, 739, -342, 339, -740, 733, -360, 338, -720, 735, -338, 761, -316, 342, -744, 740, -347, 742, -336, 730, -339, 747, -331, 339, -747, 732, -340, 734, -359, 714, -342, 340, -766, 342, -693
+                ]
+            - delay: 40ms
+
+  - id: fan_speed3_rf
+    then:
+      - repeat:
+          count: 6
+          then:
+            # Trames RAW de la commande Vitesse 3 du ventilateur
+            - remote_transmitter.transmit_raw:
+                code: [
+                  -1101, 731, -358, 739, -327, 737, -340, 735, -340, 745, -318, 363, -728, 341, -735, 339, -742, 746, -343, 320, -743, 739, -346, 737, -344, 331, -741, 737, -330, 340, -747, 731, -340, 342, -741, 340, -748, 327, -741, 335, -730, 736, -343,
+                  740, -339, 734, -341, 340, -744, 738, -351, 340, -736, 330, -737, 732, -361, 740, -342, 717, -339, 344, -738, 340, -747, 731, -340, 735, -360, 314, -747, 734, -339, 733, -361, 714, -368, 714, -340, 734, -367, 346, -692
+                ]
+            - delay: 40ms
+
+  - id: fan_speed4_rf
+    then:
+      - repeat:
+          count: 6
+          then:
+            # Trames RAW de la commande Vitesse 4 du ventilateur
+            - remote_transmitter.transmit_raw:
+                code: [
+                  -1092, 747, -318, 744, -323, 768, -316, 759, -319, 755, -317, 368, -732, 318, -746, 349, -740, 735, -341, 341, -724, 743, -342, 746, -339, 341, -722, 736, -338, 358, -738, 741, -342, 342, -718, 355, -739, 339, -722, 359, -715, 748, -331,
+                  740, -344, 737, -340, 344, -736, 340, -748, 328, -740, 749, -327, 340, -747, 328, -740, 336, -730, 741, -343, 737, -335, 355, -739, 741, -326, 739, -339, 336, -737, 350, -740, 335, -738, 338, -735, 341, -745, 336, -698
+                ]
+            - delay: 40ms
+
+  - id: fan_speed5_rf
+    then:
+      - repeat:
+          count: 6
+          then:
+            # Trames RAW de la commande Vitesse 5 du ventilateur
+            - remote_transmitter.transmit_raw:
+                code: [
+                  -1091, 741, -318, 760, -345, 729, -317, 746, -351, 742, -344, 330, -741, 337, -731, 340, -734, 760, -312, 359, -740, 719, -337, 763, -325, 336, -734, 740, -340, 335, -737, 749, -335, 358, -738, 339, -721, 358, -712, 360, -715, 744, -346,
+                  740, -347, 719, -344, 350, -743, 736, -330, 336, -755, 336, -741, 328, -737, 341, -747, 341, -719, 746, -340, 344, -743, 734, -330, 737, -332, 357, -739, 335, -738, 346, -718, 340, -751, 341, -722, 751, -341, 343, -688
+                ]
+            - delay: 40ms
+
+  - id: fan_speed6_rf
+    then:
+      - repeat:
+          count: 6
+          then:
+            # Trames RAW de la commande Vitesse 6 du ventilateur
+            - remote_transmitter.transmit_raw:
+                code: [
+                  -1126, 700, -376, 700, -376, 675, -375, 701, -375, 701, -375, 301, -775, 300, -751, 300, -776, 701, -375, 300, -776, 675, -376, 700, -376, 300, -776, 700, -376, 300, -750, 701, -375, 301, -775, 301, -775, 300, -751, 300, -776, 701, -375,
+                  676, -375, 700, -376, 300, -776, 700, -376, 300, -776, 300, -751, 300, -775, 701, -375, 676, -375, 301, -775, 701, -375, 701, -375, 701, -375, 300, -751, 300, -776, 700, -376, 675, -376, 700, -376, 300, -775, 301, -725
+                ]
+            - delay: 40ms
+
+  - id: fan_send_reverse
+    then:
+      - repeat:
+          count: 6
+          then:
+            # Trames RAW de la commande changement de sens du ventilateur
+            - remote_transmitter.transmit_raw:
+                code: [
+                  -1091, 721, -339, 735, -344, 724, -324, 739, -341, 747, -317, 341,
+                  -734, 344, -720, 336, -746, 722, -346, 339, -719, 737, -344, 725,
+                  -323, 364, -719, 722, -342, 342, -724, 741, -339, 335, -745, 318,
+                  -744, 341, -718, 336, -745, 719, -323, 739, -342, 745, -318, 344,
+                  -745, 344, -721, 735, -344, 321, -746, 717, -342, 348, -718, 341,
+                  -722, 342, -742, 736, -342, 341, -710, 340, -746, 334, -723, 725,
+                  -345, 340, -719, 337, -745, 719, -335, 338, -747, 336, -698
+                ]
+            - delay: 40ms
+
+
+# --- Lumière ---
+output:
+  - platform: template
+    id: ventilateur_output
+    type: binary
+    write_action:
+      - if:
+          condition:
+            lambda: 'return id(g_from_remote);'
+          then:
+            - logger.log: "Lumiere: etat depuis telecommande, pas d'emission"
+          else:
+            - if:
+                condition:
+                  lambda: 'return state;'
+                then:
+                  - repeat:
+                      count: 6
+                      then:
+                        # Trames RAW de la commande allumage de la lumière du ventilateur
+                        - remote_transmitter.transmit_raw:
+                            code: [
+                              -1112, 733, -344, 723, -346, 740, -347, 741, -320, 753, -316, 369, -731, 318, -746, 348, -741, 749, -327, 339, -749, 730, -339, 738, -331, 338, -748, 733, -339, 338, -733, 739, -345, 366, -714, 345, -741, 340, -736, 328, -736, 758, -319,
+                              741, -335, 746, -347, 340, -725, 352, -738, 734, -334, 739, -343, 740, -340, 737, -333, 739, -344, 338, -741, 344, -736, 339, -747, 331, -740, 735, -334, 740, -343, 738, -335, 748, -331, 735, -333, 759, -340, 348, -695
+                            ]
+                        - delay: 40ms
+
+                else:
+                  - repeat:
+                      count: 6
+                      then:
+                        # Trames RAW de la commande extinction de la lumière du ventilateur
+                        - remote_transmitter.transmit_raw:
+                            code: [
+                              -1096, 743, -344, 728, -335, 748, -327, 737, -343, 736, -339, 337, -731, 336, -760, 341, -741, 737, -336, 352, -712, 753, -338, 739, -325, 362, -719, 746, -344, 346, -719, 740, -347, 336, -747, 331, -740, 334, -735, 338, -748, 733, -340,
+                              735, -361, 716, -342, 338, -767, 727, -339, 342, -724, 745, -341, 750, -318, 745, -347, 743, -319, 345, -745, 747, -342, 734, -340, 742, -326, 737, -340, 735, -343, 754, -318, 745, -347, 737, -344, 333, -741, 357, -687
+                            ]
+                        - delay: 40ms
+
+# ============================================================================
+# ZONE A NE PAS MODIFIER — logique de sortie, fan et light
+# ============================================================================
+
+light:
+  - platform: binary
+    name: "${light_name}"
+    id: ventilateur_light
+    output: ventilateur_output
+
+# --- Fan (Off + 6 vitesses + sens) ---
+fan:
+  - platform: template
+    name: "${fan_name}"
+    id: ventilateur_fan
+    speed_count: 6
+    has_direction: true
+    restore_mode: NO_RESTORE
+    on_turn_on:
+      - if:
+          condition:
+            lambda: 'return !id(booting) && !id(g_from_remote);'
+          then:
+            - lambda: |-
+                int sp = id(ventilateur_fan).speed;
+                if (sp <= 1)      id(fan_speed1_rf).execute();
+                else if (sp == 2) id(fan_speed2_rf).execute();
+                else if (sp == 3) id(fan_speed3_rf).execute();
+                else if (sp == 4) id(fan_speed4_rf).execute();
+                else if (sp == 5) id(fan_speed5_rf).execute();
+                else if (sp == 6) id(fan_speed6_rf).execute();
+                else              id(fan_speed3_rf).execute();
+    on_turn_off:
+      - if:
+          condition:
+            lambda: 'return !id(booting) && !id(g_from_remote);'
+          then:
+            - script.execute: fan_off_rf
+    on_speed_set:
+      - if:
+          condition:
+            lambda: 'return !id(booting) && !id(g_from_remote);'
+          then:
+            - lambda: |-
+                int sp = id(ventilateur_fan).speed;
+                if (sp == 1)      id(fan_speed1_rf).execute();
+                else if (sp == 2) id(fan_speed2_rf).execute();
+                else if (sp == 3) id(fan_speed3_rf).execute();
+                else if (sp == 4) id(fan_speed4_rf).execute();
+                else if (sp == 5) id(fan_speed5_rf).execute();
+                else if (sp == 6) id(fan_speed6_rf).execute();
+    on_direction_set:
+      then:
+        - if:
+            condition:
+              lambda: 'return !id(booting) && !id(g_from_remote);'
+            then:
+              - lambda: |-
+                  bool want_rev = (id(ventilateur_fan).direction == fan::FanDirection::REVERSE);
+                  if (want_rev != id(g_fan_direction)) {
+                    id(fan_send_reverse).execute();
+                    id(g_fan_direction) = want_rev;
+                  }
+                  id(ventilateur_fan).publish_state();
